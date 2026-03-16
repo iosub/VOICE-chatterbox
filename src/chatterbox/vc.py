@@ -2,12 +2,12 @@ from pathlib import Path
 
 import librosa
 import torch
-import perth
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 
 from .models.s3tokenizer import S3_SR
 from .models.s3gen import S3GEN_SR, S3Gen
+from .watermark import build_watermarker
 
 
 REPO_ID = "ResembleAI/chatterbox"
@@ -26,7 +26,7 @@ class ChatterboxVC:
         self.sr = S3GEN_SR
         self.s3gen = s3gen
         self.device = device
-        self.watermarker = perth.PerthImplicitWatermarker()
+        self.watermarker = build_watermarker()
         if ref_dict is None:
             self.ref_dict = None
         else:

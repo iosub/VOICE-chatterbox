@@ -1,7 +1,9 @@
 import random
+from pathlib import Path
+
 import numpy as np
 import torch
-from chatterbox.mtl_tts import ChatterboxMultilingualTTS, SUPPORTED_LANGUAGES
+from chatterbox.mtl_tts import ChatterboxMultilingualTTS, SUPPORTED_LANGUAGES, Conditionals
 import gradio as gr
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -9,6 +11,9 @@ print(f"🚀 Running on device: {DEVICE}")
 
 # --- Global Model Initialization ---
 MODEL = None
+DEFAULT_LANGUAGE = "es"
+VOICE_PRESET_PATH = Path("voices/iosu_mtl_conds.pt")
+VOICE_PRESET_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 LANGUAGE_CONFIG = {
     "ar": {
@@ -107,11 +112,19 @@ LANGUAGE_CONFIG = {
 
 # --- UI Helpers ---
 def default_audio_for_ui(lang: str) -> str | None:
+    if VOICE_PRESET_PATH.exists():
+        return None
     return LANGUAGE_CONFIG.get(lang, {}).get("audio")
 
 
 def default_text_for_ui(lang: str) -> str:
     return LANGUAGE_CONFIG.get(lang, {}).get("text", "")
+
+
+def preset_status_text() -> str:
+    if VOICE_PRESET_PATH.exists():
+        return f"Preset de voz activo: {VOICE_PRESET_PATH}"
+    return "No hay ningún preset de voz guardado todavía."
 
 
 def get_supported_languages_display() -> str:
@@ -141,6 +154,9 @@ def get_or_load_model():
         print("Model not loaded, initializing...")
         try:
             MODEL = ChatterboxMultilingualTTS.from_pretrained(DEVICE)
+            if VOICE_PRESET_PATH.exists():
+                MODEL.conds = Conditionals.load(VOICE_PRESET_PATH, map_location=DEVICE).to(DEVICE)
+                print(f"Loaded Spanish voice preset from {VOICE_PRESET_PATH}")
             if hasattr(MODEL, 'to') and str(MODEL.device) != DEVICE:
                 MODEL.to(DEVICE)
             print(f"Model loaded successfully. Internal device: {getattr(MODEL, 'device', 'N/A')}")
@@ -168,11 +184,28 @@ def resolve_audio_prompt(language_id: str, provided_path: str | None) -> str | N
     """
     Decide which audio prompt to use:
     - If user provided a path (upload/mic/url), use it.
+    - Else, keep the loaded preset if one is already active.
     - Else, fall back to language-specific default (if any).
     """
     if provided_path and str(provided_path).strip():
         return provided_path
+    if MODEL is not None and MODEL.conds is not None and VOICE_PRESET_PATH.exists():
+        return None
     return LANGUAGE_CONFIG.get(language_id, {}).get("audio")
+
+
+def save_voice_preset(audio_prompt_path_input: str, exaggeration_input: float = 0.5):
+    current_model = get_or_load_model()
+
+    if not audio_prompt_path_input or not str(audio_prompt_path_input).strip():
+        raise gr.Error("Graba o sube un audio antes de guardar el preset de voz.")
+
+    print(f"Saving voice preset from: {audio_prompt_path_input}")
+    current_model.prepare_conditionals(audio_prompt_path_input, exaggeration=exaggeration_input)
+    current_model.conds.save(VOICE_PRESET_PATH)
+    current_model.conds = Conditionals.load(VOICE_PRESET_PATH, map_location=DEVICE).to(DEVICE)
+
+    return preset_status_text(), None
 
 
 def generate_tts_audio(
@@ -215,7 +248,7 @@ def generate_tts_audio(
     print(f"Generating audio for text: '{text_input[:50]}...'")
     
     # Handle optional audio prompt
-    chosen_prompt = audio_prompt_path_input or default_audio_for_ui(language_id)
+    chosen_prompt = resolve_audio_prompt(language_id, audio_prompt_path_input)
 
     generate_kwargs = {
         "exaggeration": exaggeration_input,
@@ -225,6 +258,8 @@ def generate_tts_audio(
     if chosen_prompt:
         generate_kwargs["audio_prompt_path"] = chosen_prompt
         print(f"Using audio prompt: {chosen_prompt}")
+    elif current_model.conds is not None and VOICE_PRESET_PATH.exists():
+        print(f"Using saved voice preset: {VOICE_PRESET_PATH}")
     else:
         print("No audio prompt provided; using default voice.")
         
@@ -248,7 +283,7 @@ with gr.Blocks() as demo:
     gr.Markdown(get_supported_languages_display())
     with gr.Row():
         with gr.Column():
-            initial_lang = "fr"
+            initial_lang = DEFAULT_LANGUAGE
             text = gr.Textbox(
                 value=default_text_for_ui(initial_lang),
                 label="Text to synthesize (max chars 300)",
@@ -268,6 +303,10 @@ with gr.Blocks() as demo:
                 label="Reference Audio File (Optional)",
                 value=default_audio_for_ui(initial_lang)
             )
+
+            preset_status = gr.Markdown(preset_status_text())
+
+            save_preset_btn = gr.Button("Guardar Voz Como Preset", variant="secondary")
             
             gr.Markdown(
                 "💡 **Note**: Ensure that the reference clip matches the specified language tag. Otherwise, language transfer outputs may inherit the accent of the reference clip's language. To mitigate this, set the CFG weight to 0.",
@@ -298,6 +337,12 @@ with gr.Blocks() as demo:
             inputs=[language_id, ref_wav, text],
             outputs=[ref_wav, text],
             show_progress=False
+        )
+
+        save_preset_btn.click(
+            fn=save_voice_preset,
+            inputs=[ref_wav, exaggeration],
+            outputs=[preset_status, ref_wav],
         )
 
     run_btn.click(
